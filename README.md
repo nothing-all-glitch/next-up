@@ -159,3 +159,7 @@ same Mac.
 ## For developers
 
 [How it works](docs/how-it-works.md) explains how the app decides whose turn it is, and how to test it.
+
+## License
+
+Next Up is free to use, change and share under the [MIT license](LICENSE). Keep the copyright notice when you do.
