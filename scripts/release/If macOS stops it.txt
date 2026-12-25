@@ -1,0 +1,12 @@
+The first time you open Next Up, macOS says that it can't check the app.
+That is because the app isn't registered with Apple. You need to allow it once:
+
+1. Click Done in that message.
+2. Open System Settings and choose Privacy & Security.
+3. Scroll down to Security. Beside the line about Next Up, click Open Anyway.
+4. Confirm it, and enter your password if macOS asks for it.
+
+The button is there for about an hour after you tried to open the app. If it's gone, open the app again.
+
+After that, Next Up opens like any other app. It has no icon in the Dock.
+Look for the small folder tab in the menu bar.

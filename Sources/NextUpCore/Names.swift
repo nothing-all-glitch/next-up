@@ -4,10 +4,23 @@ import Foundation
 public struct Names: Sendable {
     public var root: String
     public var own: [String: String]
-    public init(root: String, own: [String: String] = [:]) { self.root = root; self.own = own }
+    /// The folder whose projects can have notes, if there is one.
+    var notes: String?
+    public init(root: String, own: [String: String] = [:]) { self.root = root; self.own = own; notes = root }
 
     public static var standard: Names {
-        Names(root: FileManager.default.homeDirectoryForCurrentUser.appending(path: "Desktop/Development").path, own: Store.names())
+        standard(home: FileManager.default.homeDirectoryForCurrentUser, chosen: UserDefaults.standard.string(forKey: "projects"), own: Store.names())
+    }
+
+    /// Your projects are in the folder you chose, or in `Desktop/Development` if that exists. Otherwise they can be
+    /// anywhere at home, and nobody has asked for notes.
+    static func standard(home: URL, chosen: String?, own: [String: String]) -> Names {
+        let usual = home.appending(path: "Desktop/Development").path
+        if let chosen { return Names(root: (chosen as NSString).expandingTildeInPath, own: own) }
+        if FileManager.default.fileExists(atPath: usual) { return Names(root: usual, own: own) }
+        var n = Names(root: home.path, own: own)
+        n.notes = nil
+        return n
     }
 
     public func project(cwd: String, title: String) -> String {

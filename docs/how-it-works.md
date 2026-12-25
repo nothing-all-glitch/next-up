@@ -88,6 +88,15 @@ The other commands are in `obey` in `Sources/NextUp/App.swift`. `screen off` and
 went dark. `--still` turns motion off, `--no-room` pretends that the menu bar is full, and `--closed` starts the app
 without opening the panel.
 
+## Making a release
+
+    scripts/package.sh
+
+This builds the app for Apple silicon and Intel and makes `build/Next-Up-<version>.dmg`. The version is at the top of
+`scripts/build_app.sh`. `scripts/release/window.swift` draws the install window and writes its layout.
+
+The app isn't signed with an Apple Developer ID, so macOS stops it on other Macs until people allow it.
+
 ## The pictures
 
 The pictures in the README use invented content from `Sample` in `Sources/NextUp/Render.swift`. Keep real sessions out

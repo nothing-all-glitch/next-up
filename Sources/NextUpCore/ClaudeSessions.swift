@@ -36,6 +36,8 @@ final class ClaudeSessions {
     var recordsFolder: URL { home.appending(path: "Library/Application Support/Claude/claude-code-sessions") }
     var liveFolder: URL { home.appending(path: ".claude/sessions") }
     var projectsFolder: URL { home.appending(path: ".claude/projects") }
+    /// Claude Code has been used on this Mac. If its sessions can't be read then, something is wrong.
+    var isUsed: Bool { [home.appending(path: ".claude"), recordsFolder].contains { FileManager.default.fileExists(atPath: $0.path) } }
 
     /// `changed` are the files that have changed since the last reading. Without it, everything is looked at again.
     func read(names: Names, now: Date, steps: Bool = true, awake: Date = .distantPast, changed: Set<String>? = nil) throws -> Reading {

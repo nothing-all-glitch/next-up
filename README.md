@@ -1,7 +1,9 @@
 # Next Up
 
-Next Up is a small Mac app that sits in the menu bar. It shows which of your Claude and Codex sessions have stopped and
-are waiting for an answer from you.
+Next Up is a small Mac app that sits in the menu bar. It shows which of your Claude Code and Codex sessions have stopped
+and are waiting for an answer from you.
+
+**[Download Next Up for Mac](https://github.com/nothing-all-glitch/next-up/releases/latest)** (macOS 26 or newer)
 
 When you run several sessions at once, it's easy to miss that one of them asked you something an hour ago. Next Up puts
 all the open questions in one list. The number in the menu bar tells you how many there are.
@@ -53,28 +55,27 @@ Move the pointer over the bars to see what was going on at that moment. Click a 
 
 ## Install it
 
-You need:
+You need macOS 26 or newer, and the Claude app for Mac, the Codex app, or both.
 
-- macOS 26 or newer
-- Xcode 26 or newer
-- the Claude app for Mac, the Codex app, or both
+1. Download the `.dmg` file from the [latest release](https://github.com/nothing-all-glitch/next-up/releases/latest).
+2. Open it and drag Next Up to Applications.
+3. Open Next Up from your Applications folder.
 
-Open Terminal and run these lines:
+**The first time, macOS will stop it.** It says that it can't check the app, because Next Up isn't registered with
+Apple. You need to allow it once:
 
-```
-git clone https://github.com/nothing-all-glitch/next-up.git
-cd next-up
-scripts/build_app.sh --install
-open ~/Applications/"Next Up.app"
-```
+1. Click **Done** in that message.
+2. Open System Settings and choose **Privacy & Security**.
+3. Scroll down to Security. Beside the line about Next Up, click **Open Anyway**.
+4. Confirm it, and enter your password if macOS asks for it.
 
-This builds the app on your Mac and puts it in the Applications folder inside your home folder.
-
-macOS may ask if Next Up can read your Desktop folder. It needs that only for your project notes, which are explained
-below. If you say no, the sessions still work.
+The button is there for about an hour after you tried to open the app. If it's gone, open the app again. If you would
+rather not allow it, you can [build the app yourself](#build-it-yourself).
 
 Next Up has no icon in the Dock. Look for the small folder tab in the menu bar. To start it every time you log in,
 right-click the tab and choose **Open at Login**.
+
+To remove Next Up, right-click the tab, choose **Quit Next Up**, and move the app to the Trash.
 
 ## Keys
 
@@ -106,8 +107,14 @@ like this:
 A line with the word "phone" goes to the phone tab, and a line with "headset" goes to the headset tab. Everything else
 goes to the Mac tab. Notes don't count in the menu bar number, because no agent is waiting for them.
 
-Next Up looks for these files in `Desktop/Development` in your home folder. If your projects are somewhere else, change
-that path in `Sources/NextUpCore/Names.swift` and build the app again.
+Next Up looks for these files in `Desktop/Development` in your home folder. If your projects are somewhere else, tell it
+where. For a folder called `Code`, run this line in Terminal, then quit Next Up and open it again:
+
+```
+defaults write local.nextup.app projects ~/Code
+```
+
+macOS may ask if Next Up can read that folder. If you say no, the sessions still work.
 
 To give a project a nicer name, make a file called `names.json` in `~/Library/Application Support/Next Up`:
 
@@ -134,6 +141,20 @@ tomorrow. The other remembers if you already know where to find the app.
 
 Open Next Up again from Spotlight (Cmd+Space). The panel opens even if the menu bar is full and there is no room for
 the tab.
+
+## Build it yourself
+
+You need Xcode 26 or newer. Open Terminal and run these lines:
+
+```
+git clone https://github.com/nothing-all-glitch/next-up.git
+cd next-up
+scripts/build_app.sh --install
+open ~/Applications/"Next Up.app"
+```
+
+This puts the app in the Applications folder inside your home folder. macOS doesn't stop an app that was built on the
+same Mac.
 
 ## For developers
 

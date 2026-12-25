@@ -157,7 +157,7 @@ enum Motion {
         }
         if hidden > 0 { out.append(.more(hidden)) }
         if rows.isEmpty { out.append(.none) }
-        out.append(.heading(shown.working.isEmpty ? (cantTell ? "Claude’s own list can’t be read right now" : "No agent is working") : "Agents have it"))
+        out.append(.heading(shown.working.isEmpty ? (shown.problems.contains("Can’t read Claude sessions") ? "Claude’s own list can’t be read right now" : "No agent is working") : "Agents have it"))
         return out + shown.working.map(Entry.agent)
     }
 

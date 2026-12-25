@@ -32,6 +32,37 @@ private struct Home {
     func done() { try? FileManager.default.removeItem(at: url) }
 }
 
+@Suite("On somebody else’s Mac") struct NewMac {
+    @Test func whatIsMissingIsNotAlwaysWrong() async throws {
+        let home = FileManager.default.temporaryDirectory.appending(path: "nextup-\(UUID().uuidString)"), fm = FileManager.default
+        defer { try? fm.removeItem(at: home) }
+        func add(_ f: String) throws { try fm.createDirectory(at: home.appending(path: f), withIntermediateDirectories: true) }
+        func problem() async -> String? { await SessionReader(home: home, names: Names(root: "/u")).read().problem }
+        try add("Desktop")
+        #expect(await problem() == "Can’t find Claude or Codex sessions on this Mac")
+        try add(".codex")
+        #expect(await problem() == nil)
+        // Claude was used, so a missing list is a problem.
+        try add(".claude")
+        #expect(await problem() == "Can’t read Claude sessions")
+        try add(".claude/sessions"); try add("Library/Application Support/Claude/claude-code-sessions")
+        #expect(await problem() == nil)
+    }
+    @Test func projectsCanBeAnywhere() async throws {
+        let home = FileManager.default.temporaryDirectory.appending(path: "nextup-\(UUID().uuidString)"), fm = FileManager.default
+        defer { try? fm.removeItem(at: home) }
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        let free = Names.standard(home: home, chosen: nil, own: [:]), chosen = Names.standard(home: home, chosen: home.path + "/Code", own: [:])
+        #expect(free.project(cwd: home.path + "/Code/paper-boats", title: "t") == "Paper Boats" && free.project(cwd: home.path, title: "t") == "t")
+        #expect(await NotesReader(names: free).read() == Reading())
+        #expect(chosen.root == home.path + "/Code")
+        // You chose this folder, so you should know that it isn't there.
+        #expect(await NotesReader(names: chosen).read().problem != nil)
+        try fm.createDirectory(at: home.appending(path: "Desktop/Development"), withIntermediateDirectories: true)
+        #expect(Names.standard(home: home, chosen: nil, own: [:]).root == home.path + "/Desktop/Development")
+    }
+}
+
 @Suite("After the agent has stopped") struct BackgroundTests {
     @Test func aHelperKeepsTheSessionInTheList() throws {
         let h = try Home()
