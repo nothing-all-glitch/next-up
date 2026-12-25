@@ -19,7 +19,7 @@ struct DayAxis: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.clear
-            ForEach(model.scale.ticks(), id: \.0) { t in label(Self.hour(t.0), at: t.1) }
+            ForEach(model.scale.ticks, id: \.at) { t in label(Self.hour(t.at), at: t.x) }
             // Hours without any work are left out here.
             ForEach(model.scale.pieces.filter(\.folded), id: \.from) { f in label("···", at: (f.left + f.right) / 2) }
             if let look = model.look {
@@ -54,7 +54,7 @@ struct DayGrid: View {
     var p: Palette
     var body: some View {
         Canvas { c, size in
-            for t in scale.ticks() { c.fill(Path(CGRect(x: t.1.rounded(), y: 0, width: 1, height: size.height)), with: .color(p.line2)) }
+            for t in scale.ticks { c.fill(Path(CGRect(x: t.x.rounded(), y: 0, width: 1, height: size.height)), with: .color(p.line2)) }
         }
     }
 }
@@ -148,8 +148,7 @@ struct LaneRow: View {
                     Bars(spans: spans(lane.blocks), height: 10, sweep: model.sweep).fill(p.work)
                 }
                 .frame(width: DaySize.track)
-                Text(label).fontWeight(strong ? .semibold : .regular).foregroundStyle(strong ? p.ink2 : p.sec2).monospacedDigit().lineLimit(1)
-                    .frame(width: DaySize.word, alignment: .trailing)
+                LaneWord(lane: lane, model: model, p: p)
             }
             .frame(height: DaySize.row)
             .background { RoundedRectangle(cornerRadius: 8).fill(p.line2.opacity(hover || model.picked == lane.id ? 0.7 : 0)).padding(.horizontal, -10) }
@@ -168,6 +167,28 @@ struct LaneRow: View {
     }
     /// The question that is still open. Waits that are over were your own pauses, and stay empty.
     private var wait: Stretch? { if case .waiting = lane.state, let w = lane.past.last, w.kind == .wait { w } else { nil } }
+    private var spoken: String {
+        let now = LaneWord.now(lane, model.now)
+        return switch lane.state {
+        case .waiting: "Waiting \(now)"
+        case .ended: "Ended \(now)"
+        default: now.prefix(1).uppercased() + now.dropFirst()
+        }
+    }
+    private func spans(_ all: [Stretch]) -> [ClosedRange<CGFloat>] {
+        all.filter { $0.to > model.scale.from }.map { let a = model.scale.x($0.from); return a...max(a, model.scale.x($0.to)) }
+    }
+}
+
+/// The word at the end of a row. It is all that changes in a row while the pointer moves through the day.
+private struct LaneWord: View {
+    var lane: Lane
+    var model: PanelModel
+    var p: Palette
+    var body: some View {
+        Text(label).fontWeight(strong ? .semibold : .regular).foregroundStyle(strong ? p.ink2 : p.sec2).monospacedDigit().lineLimit(1)
+            .frame(width: DaySize.word, alignment: .trailing)
+    }
     private var strong: Bool {
         if let look = model.look { return lane.at(look)?.kind == .wait }
         return switch lane.state { case .waiting, .quiet: true; default: false }
@@ -178,23 +199,16 @@ struct LaneRow: View {
             if let w = lane.waited(at: look) { return Times.ago(look.addingTimeInterval(-w), look) }
             return switch lane.at(look)?.kind { case .work: "working"; case .quiet: "quiet"; case .command: "running"; default: "" }
         }
-        return switch lane.state {
-        case .waiting(let d): Times.ago(d, model.now)
+        return Self.now(lane, model.now)
+    }
+    static func now(_ lane: Lane, _ now: Date) -> String {
+        switch lane.state {
+        case .waiting(let d): Times.ago(d, now)
         case .working: "working"
         case .quiet: "quiet"
         case .background(.helpers(let n), _): n == 1 ? "helper" : "helpers"
         case .background: "running"
-        case .ended(let d): Times.at(d, model.now)
+        case .ended(let d): Times.at(d, now)
         }
-    }
-    private var spoken: String {
-        switch lane.state {
-        case .waiting: "Waiting \(label)"
-        case .ended: "Ended \(label)"
-        default: label.prefix(1).uppercased() + label.dropFirst()
-        }
-    }
-    private func spans(_ all: [Stretch]) -> [ClosedRange<CGFloat>] {
-        all.filter { $0.to > model.scale.from }.map { let a = model.scale.x($0.from); return a...max(a, model.scale.x($0.to)) }
     }
 }

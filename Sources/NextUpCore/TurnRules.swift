@@ -1,10 +1,10 @@
 import Foundation
 
 /// The facts about one session, whichever app it runs in.
-public struct SessionFacts: Sendable {
+public struct SessionFacts: Equatable, Sendable {
     public enum Status: Equatable, Sendable { case busy, waiting(String), idle, closed }
     /// The short question the Claude app stores beside a finished turn.
-    public struct Box: Sendable {
+    public struct Box: Equatable, Sendable {
         public var ask: String?
         public var recap: String?
         public var fresh: Bool
@@ -83,6 +83,12 @@ public enum TurnRules {
 }
 
 public enum Words {
+    // Swift builds a pattern again each time its line runs, which takes longer than using it. So each is built once.
+    nonisolated(unsafe) private static let greeting = /(?i)what.s on your mind|(how|what) can i (help|do for)|what would you like to (do|work on)/
+    nonisolated(unsafe) private static let link = /\[([^\]]*)\]\([^)]*\)/
+    nonisolated(unsafe) private static let bullet = /\s*(?:[-*+]|\d+[.)])\s+/
+    nonisolated(unsafe) private static let quote = /\s*>+\s*/
+
     /// The last sentence, when the message closes by asking something.
     public static func closingQuestion(_ text: String) -> String? {
         guard let last = text.split(whereSeparator: \.isNewline).last(where: { !$0.allSatisfy(\.isWhitespace) }) else { return nil }
@@ -100,18 +106,18 @@ public enum Words {
         }
         let ask = String(line[start...])
         // A greeting asks for work. It isn't stuck without an answer.
-        if ask.contains(/(?i)what.s on your mind|(how|what) can i (help|do for)|what would you like to (do|work on)/) { return nil }
+        if ask.contains(greeting) { return nil }
         return ask.count > 3 ? ask : nil
     }
 
     /// Removes the Markdown an agent writes, keeping the words.
     public static func plain(_ s: String) -> String {
         var t = s
-        t = t.replacing(/\[([^\]]*)\]\([^)]*\)/) { String($0.1) }
-        t = t.replacing(/^\s*(?:[-*+]|\d+[.)])\s+/, with: "")
-        t = t.replacing(/^\s*>+\s*/, with: "")
-        t = t.replacing("**", with: "").replacing("`", with: "").replacing("__", with: "")
-        t = t.replacing(/\s+/, with: " ")
+        if t.contains("](") { t = t.replacing(link) { String($0.1) } }
+        if let m = t.prefixMatch(of: bullet) { t.removeSubrange(m.range) }
+        if let m = t.prefixMatch(of: quote) { t.removeSubrange(m.range) }
+        for mark in ["**", "`", "__"] where t.contains(mark) { t = t.replacing(mark, with: "") }
+        t = t.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return t.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "*_")))
     }
 

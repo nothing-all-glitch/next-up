@@ -2,26 +2,62 @@ import Foundation
 
 /// Reads only the end of a Claude Code transcript. Whole files reach hundreds of megabytes.
 public enum Transcript {
-    public static func ending(of url: URL, bytes: UInt64 = 400_000) -> Ending? {
-        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? h.close() }
-        guard let size = try? h.seekToEnd() else { return nil }
-        let from = size > bytes ? size - bytes : 0
-        try? h.seek(toOffset: from)
-        guard let data = try? h.readToEnd() else { return nil }
-        var lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
-        if from > 0, !lines.isEmpty { lines.removeFirst() }
-        let e = parse(lines)
-        // Records that aren't messages can fill the whole part. The agent's last message is then further back.
-        return e.met || from == 0 ? e : ending(of: url, bytes: bytes * 4)
+    static func ending(of url: URL) -> Ending? {
+        var f = Follow()
+        return f.read(url)
+    }
+
+    /// What the end of one transcript says. When the file has grown, it goes on from there.
+    struct Follow {
+        private(set) var ending = Ending()
+        private var growing = Growing(), page = Page()
+        /// Only the last words were read. That is enough for an agent that has stopped.
+        private var short = false
+        /// How far the task list had moved on when its beginning was last searched for.
+        private var searched: Int?
+
+        /// `deep` also finds the step that a busy agent is on.
+        mutating func read(_ url: URL, deep: Bool = false) -> Ending? {
+            if deep, short { growing = Growing(); short = false }
+            var bytes: UInt64 = deep ? 400_000 : 64_000
+            while true {
+                var from: UInt64?, p = page
+                let rest = growing.more(url) { h, size in
+                    p = Page()
+                    from = Growing.lineStart(h, size, last: bytes)
+                    return from!
+                } line: { p.take($0) }
+                guard let rest else { return nil }
+                page = p
+                // A last line without its end can still be whole. It is read again when more has come.
+                if !rest.isEmpty { p.take(rest) }
+                var e = p.result
+                // Tool output, or records that aren't messages, can fill the whole part. The agent's words are then further back.
+                if let from, from > 0, bytes < 400_000 ? e.text.isEmpty && e.card == nil : !e.met {
+                    growing = Growing()
+                    bytes = max(400_000, bytes * 4)
+                    continue
+                }
+                if let from { short = from > 0 && bytes < 400_000; searched = nil }
+                if deep, page.steps.isEmpty, searched != e.loose {
+                    searched = e.loose
+                    page.steps = Transcript.steps(in: url)
+                    e = page.steps.isEmpty ? e : page.result
+                }
+                e.step = e.step ?? ending.step
+                e.deviceUse = e.deviceUse ?? ending.deviceUse
+                ending = e
+                return e
+            }
+        }
     }
 
     /// Finds the agent's last whole task list, however far back it is, and the changes since. Only those lines are read
     /// closely, and the file is mapped, not loaded.
-    static func step(in url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return nil }
+    static func steps(in url: URL) -> [Step] {
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return [] }
         let mark = Data("__update_plan\"".utf8), whole = Data("\"items\"".utf8), newline = Data([0x0A])
-        var lines: [Data] = [], end = data.endIndex
+        var lines: [Data] = [], end = data.endIndex, page = Page()
         let limit = max(data.startIndex, data.endIndex - 200_000_000)
         while end > limit, let hit = data.range(of: mark, options: .backwards, in: limit..<end) {
             let from = data.range(of: newline, options: .backwards, in: limit..<hit.lowerBound)?.upperBound ?? limit
@@ -34,7 +70,8 @@ public enum Transcript {
             lines.append(line)
             if line.range(of: whole) != nil { break }
         }
-        return parse(lines.reversed()).step
+        lines.reversed().forEach { page.take($0) }
+        return page.steps
     }
 
     /// What the agent said a command was for, given the task that it became.
@@ -60,13 +97,31 @@ public enum Transcript {
     }
 
     static func parse(_ lines: [Data]) -> Ending {
-        var e = Ending()
-        var steps: [(String, String)] = []
-        for line in lines {
-            guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+        var p = Page()
+        lines.forEach { p.take($0) }
+        return p.result
+    }
+
+    typealias Step = (words: String, status: String)
+
+    /// Goes through the messages one by one and keeps what matters at the end.
+    struct Page {
+        private var e = Ending()
+        var steps: [Step] = []
+
+        var result: Ending {
+            var e = e
+            e.step = steps.first { $0.status == "in_progress" }?.words
+            if !steps.isEmpty { e.loose = 0 }
+            return e
+        }
+
+        mutating func take(_ line: Data) {
+            // Most of a transcript is not messages, and finding that out is much quicker than reading the line.
+            guard has(line, #""assistant""#) || has(line, #""user""#), let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   o["isSidechain"] as? Bool != true,
                   let type = o["type"] as? String, type == "assistant" || type == "user",
-                  let message = o["message"] as? [String: Any] else { continue }
+                  let message = o["message"] as? [String: Any] else { return }
             let blocks = message["content"] as? [[String: Any]] ?? []
             e.wrote = date(o["timestamp"]) ?? e.wrote
             if type == "assistant" {
@@ -99,16 +154,13 @@ public enum Transcript {
                 if let results = blocks.first(where: { $0["type"] as? String == "tool_result" }) {
                     // A dismissed card still leaves the agent stopped. A real answer doesn't.
                     if e.card != nil, !String(describing: results["content"] ?? "").contains("doesn't want to proceed") { e.card = nil }
-                    continue
+                    return
                 }
                 let said = (message["content"] as? String) ?? blocks.compactMap { $0["text"] as? String }.joined(separator: " ")
                 let t = said.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !t.isEmpty, !t.hasPrefix("[Request interrupted") { e.answered = true; e.card = nil; e.met = true }
             }
         }
-        e.step = steps.first { $0.1 == "in_progress" }?.0
-        if !steps.isEmpty { e.loose = 0 }
-        return e
     }
 
     static func has(_ line: Data, _ words: StaticString) -> Bool {
@@ -145,25 +197,26 @@ public enum Transcript {
         return (.wrote(), at)
     }
 
-    private static func advance(_ steps: inout [(String, String)], _ input: [String: Any]) {
+    private static func advance(_ steps: inout [Step], _ input: [String: Any]) {
         if let items = input["items"] as? [[String: Any]] {
             steps = items.map { ($0["content"] as? String ?? "", $0["status"] as? String ?? "") }
             return
         }
-        if input["advance"] as? Bool == true, let i = steps.firstIndex(where: { $0.1 == "in_progress" }) {
-            steps[i].1 = "completed"
-            if let n = steps[i...].firstIndex(where: { $0.1 == "pending" }) { steps[n].1 = "in_progress" }
+        if input["advance"] as? Bool == true, let i = steps.firstIndex(where: { $0.status == "in_progress" }) {
+            steps[i].status = "completed"
+            if let n = steps[i...].firstIndex(where: { $0.status == "pending" }) { steps[n].status = "in_progress" }
         }
-        for d in input["done"] as? [Int] ?? [] where steps.indices.contains(d - 1) { steps[d - 1].1 = "completed" }
-        if let s = input["start"] as? Int, steps.indices.contains(s - 1) { steps[s - 1].1 = "in_progress" }
+        for d in input["done"] as? [Int] ?? [] where steps.indices.contains(d - 1) { steps[d - 1].status = "completed" }
+        if let s = input["start"] as? Int, steps.indices.contains(s - 1) { steps[s - 1].status = "in_progress" }
     }
 
-    static func usesDevice(_ command: String) -> Bool {
-        command.contains(/\badb\b|\bmetavr\b|\bhzdb\b/)
-    }
+    nonisolated(unsafe) private static let device = /\badb\b|\bmetavr\b|\bhzdb\b/
+    static func usesDevice(_ command: String) -> Bool { command.contains(device) }
+
+    private static let time = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
 
     static func date(_ any: Any?) -> Date? {
         guard let s = any as? String else { return nil }
-        return try? Date(s, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        return try? Date(s, strategy: time)
     }
 }

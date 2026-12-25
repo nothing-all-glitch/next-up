@@ -10,6 +10,7 @@ enum Render {
         if args.contains("--appicon") { appIcon(to: args[0]); exit(0) }
         if args.contains("--icons") { icons(to: args[0]); exit(0) }
         let model = PanelModel(store: Store(folder: FileManager.default.temporaryDirectory.appending(path: "nextup-render-\(ProcessInfo.processInfo.processIdentifier)")))
+        model.onScreen = true
         Task {
             var s = Sample.snapshot, now = Sample.now
             if args.contains("--live") { now = Date(); s = Snapshot([await SessionReader().read(now: now), await CodexReader().read(now: now), await NotesReader().read(now: now)], devices: await DeviceReader().read()) }

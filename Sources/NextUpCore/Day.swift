@@ -150,47 +150,15 @@ struct Diary {
     }
 }
 
-/// Follows one file as it grows, so each part is read once.
+/// Follows one session's file through the day.
 struct Tail {
     private(set) var diary = Diary()
-    private var at: UInt64?
+    private var growing = Growing()
 
     mutating func follow(_ file: URL, since start: Date, beat: (Data) -> (Diary.Beat, Date)?) {
-        guard let h = try? FileHandle(forReadingFrom: file) else { return }
-        defer { try? h.close() }
-        guard let size = try? h.seekToEnd() else { return }
-        if let a = at, a > size { self = Tail() }
-        var here = at ?? Self.place(h, size, start, beat), chunk = 4_000_000
-        while here < size {
-            let done: Bool = autoreleasepool {
-                try? h.seek(toOffset: here)
-                guard let data = try? h.read(upToCount: chunk), !data.isEmpty else { return true }
-                guard let end = data.withUnsafeBytes({ $0.lastIndex(of: 0x0A) }) else {
-                    // Either a line that is still being written, or one longer than was read.
-                    if data.count < chunk { return true }
-                    chunk *= 4
-                    return false
-                }
-                Self.lines(data, upTo: end + 1) { if let (b, t) = beat($0) { diary.note(b, at: t) }; return true }
-                here += UInt64(end + 1)
-                return false
-            }
-            if done { break }
-        }
-        at = here
-    }
-
-    /// Hands over the lines one by one, without copying, until told to stop. Most of a transcript is not messages.
-    private static func lines(_ data: Data, upTo end: Int, _ each: (Data) -> Bool) {
-        data.withUnsafeBytes { b in
-            guard let base = b.baseAddress else { return }
-            var from = 0
-            while from < end {
-                let to = memchr(base + from, 0x0A, end - from).map { UnsafeRawPointer($0) - base } ?? end
-                if to > from || from == 0, !each(Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + from), count: to - from, deallocator: .none)) { return }
-                from = to + 1
-            }
-        }
+        var d = diary
+        _ = growing.more(file) { h, size in d = Diary(); return Self.place(h, size, start, beat) } line: { if let (b, t) = beat($0) { d.note(b, at: t) } }
+        diary = d
     }
 
     /// Goes back from the end until the messages are older than the start of the day.
@@ -200,10 +168,9 @@ struct Tail {
         while from > step {
             from -= step
             let found: UInt64? = autoreleasepool {
-                try? h.seek(toOffset: from)
-                guard let data = try? h.read(upToCount: Int(step)) else { return nil }
+                guard let data = Growing.part(h, from, step) else { return nil }
                 var first: Int?, old = false
-                Self.lines(data, upTo: data.count) { line in
+                Growing.lines(data, upTo: data.count) { line in
                     // The first line is cut off at its start.
                     guard first != nil else { first = line.count + 1; return true }
                     guard let (_, t) = beat(line) else { return true }
@@ -218,19 +185,19 @@ struct Tail {
     }
 }
 
-/// Reads what every session did today. It has its own readers, so that a long first read holds nothing else up.
+/// Reads what every session did today. It works on its own, so that a long first read holds nothing else up.
 public actor DayReader {
-    private let claude: ClaudeSessions
+    private let claude: SessionReader
     private let codex: CodexReader
-    private let names: Names
     private var tails: [String: Tail] = [:]
     private var logs: [String: CommandLog] = [:]
 
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser, names: Names = .standard) {
-        claude = ClaudeSessions(home: home)
-        codex = CodexReader(home: home, names: names)
-        self.names = names
+        self.init(claude: SessionReader(home: home, names: names), codex: CodexReader(home: home, names: names))
     }
+
+    /// The readers that keep the list know every session already.
+    public init(claude: SessionReader, codex: CodexReader) { self.claude = claude; self.codex = codex }
 
     public func read(now: Date = Date()) async -> [Lane] {
         let start = Day.start(now)
@@ -241,9 +208,9 @@ public actor DayReader {
             tails[file.path, default: Tail()].follow(file, since: start, beat: beat)
             return tails[file.path]!.diary.stretches(since: start)
         }
-        for r in (try? claude.allRecords()) ?? [] where now.timeIntervalSince(r.activity) < TurnRules.window {
-            var l = Lane(session: r.id, project: names.project(cwd: r.cwd, title: r.title), title: r.title, opens: URL(string: "claude://claude.ai/epitaxy/\(r.id)"))
-            if r.activity > start, let f = claude.transcript(r) {
+        for s in await claude.recent(now: now, active: start) {
+            var l = s.lane
+            if let f = s.file {
                 var log = logs[f.path] ?? CommandLog()
                 l.past = past(f) { log.note($0); return Transcript.beat($0) }
                 logs[f.path] = log
@@ -332,8 +299,11 @@ public struct DayScale: Equatable, Sendable {
     public let width: Double
     public static let foldWidth = 12.0
     static let foldsOver: TimeInterval = 90 * 60
+    /// Round times that have room for their label.
+    public struct Tick: Equatable, Sendable { public var at: Date, x: Double }
+    public private(set) var ticks: [Tick] = []
 
-    public init(_ lanes: [Lane], now: Date, width: Double) {
+    public init(_ lanes: [Lane], now: Date, width: Double, calendar: Calendar = .current) {
         self.width = width
         let busy = lanes.flatMap(\.past).filter { $0.kind == .work || $0.kind == .quiet }.sorted { $0.from < $1.from }
         // At least an hour, so that a day that has just begun isn't one huge block.
@@ -360,6 +330,7 @@ public struct DayScale: Equatable, Sendable {
             pieces.append(Piece(from: a, to: b, left: x, right: x + w, folded: folded))
             x += w
         }
+        ticks = marks(calendar)
     }
 
     public var from: Date { pieces.first?.from ?? .distantPast }
@@ -374,20 +345,19 @@ public struct DayScale: Equatable, Sendable {
         return p.from.addingTimeInterval(min(max((x - p.left) / max(p.right - p.left, 0.001), 0), 1) * p.to.timeIntervalSince(p.from))
     }
 
-    /// Round times that have room for their label.
-    public func ticks(calendar: Calendar = .current) -> [(Date, Double)] {
+    private func marks(_ calendar: Calendar) -> [Tick] {
         guard let p = pieces.filter({ !$0.folded }).max(by: { $0.right - $0.left < $1.right - $1.left }), p.right > p.left else { return [] }
         let perPoint = p.to.timeIntervalSince(p.from) / (p.right - p.left)
         // A whole hour is only a number, "14", and needs less room than "14:30".
         let step = [15, 30, 60, 120, 180, 240].map { Double($0) * 60 }.first { $0 / perPoint >= ($0 < 3600 ? 44 : 26) } ?? 6 * 3600
         let zero = calendar.startOfDay(for: from)
-        var out: [(Date, Double)] = []
+        var out: [Tick] = []
         for p in pieces where !p.folded {
             var t = zero.addingTimeInterval((p.from.timeIntervalSince(zero) / step).rounded(.up) * step)
-            while t <= p.to { out.append((t, x(t))); t += step }
+            while t <= p.to { out.append(Tick(at: t, x: x(t))); t += step }
         }
         // Clear of the edges, and of the mark that each fold has.
         let folds = pieces.filter(\.folded).map { ($0.left + $0.right) / 2 }
-        return out.filter { t in t.1 > 6 && t.1 < width - 6 && !folds.contains { abs($0 - t.1) < 18 } }
+        return out.filter { t in t.x > 6 && t.x < width - 6 && !folds.contains { abs($0 - t.x) < 18 } }
     }
 }

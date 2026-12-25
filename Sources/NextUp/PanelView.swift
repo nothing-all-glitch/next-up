@@ -46,7 +46,7 @@ struct PanelView: View {
         .lineHeight(.exact(points: 19))
     }
 
-    private static var swap: AnyTransition {
+    fileprivate static var swap: AnyTransition {
         Motion.on ? .asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.16).delay(0.08)), removal: .opacity.animation(.linear(duration: 0.08))) : .identity
     }
 
@@ -56,6 +56,7 @@ struct PanelView: View {
         let into: AnyTransition = switch model.arrival {
         case .side(let s) where !e.isAgent: .offset(x: s * 44).combined(with: .opacity).animation(Motion.main.delay(n * 0.026))
         case .back(e.id): .offset(x: Self.width)
+        case .there: .identity
         default: .opacity.animation(.easeOut(duration: 0.24))
         }
         return .asymmetric(insertion: into, removal: .opacity.animation(.linear(duration: 0.07)))
@@ -70,7 +71,7 @@ struct PanelView: View {
                     // Between the list and the day, one title makes way before the other comes.
                     .id(model.today).transition(Self.swap)
                 Spacer(minLength: 10)
-                if !model.status.isEmpty { Text(model.status).monospacedDigit().foregroundStyle(p.sec).contentTransition(.numericText()).id(model.today).transition(Self.swap) }
+                StatusLine(model: model, p: p)
             }
             .lineLimit(1)
             .padding(.horizontal, 8)
@@ -131,6 +132,15 @@ struct PanelView: View {
     private var foot: String {
         if model.laterCount > 0 { return "\(model.laterCount) moved to tomorrow" }
         return model.loaded ? "Checked at \(Times.at(model.now, model.now))" : "Reading your sessions"
+    }
+}
+
+/// On its own, because it follows the pointer through the day and the rest of the panel doesn't.
+private struct StatusLine: View {
+    var model: PanelModel
+    var p: Palette
+    var body: some View {
+        if !model.status.isEmpty { Text(model.status).monospacedDigit().foregroundStyle(p.sec).contentTransition(.numericText()).id(model.today).transition(PanelView.swap) }
     }
 }
 

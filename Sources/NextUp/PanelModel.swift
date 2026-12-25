@@ -19,8 +19,8 @@ enum Motion {
     private(set) var loaded = false
     /// Counts the times the headset came free, each worth a small nod.
     private(set) var nods = 0
-    /// How new rows come in: beside a tab change, back from tomorrow, or simply there.
-    enum Arrival { case plain, side(CGFloat), back(String) }
+    /// How new rows come in: beside a tab change, back from tomorrow, or already there when the panel opens.
+    enum Arrival { case plain, side(CGFloat), back(String), there }
     private(set) var arrival = Arrival.plain
     private(set) var kicks: [Elastic.Kick] = []
     /// The sessions that changed sides last.
@@ -29,14 +29,17 @@ enum Motion {
     private(set) var pulled: (id: String, x: CGFloat)?
     @ObservationIgnored var hovered: String?
     @ObservationIgnored let ledger = Ledger()
-    /// What you saw when you last closed the panel.
-    @ObservationIgnored private var seen: (Snapshot, Date)?
-    @ObservationIgnored private var newest: Snapshot?
+    /// The newest list, while the panel is closed or still catching up. Drawing it for nobody would only cost power.
+    @ObservationIgnored private var newest: (list: Snapshot, at: Date)?
+    /// You have closed the panel before, so `shown` is what you saw then.
+    @ObservationIgnored private var seen = false
     /// The panel hangs from the icon: 0 is folded into it, 1 is open.
     var unfolded: CGFloat = 0
     var icon = CGRect(x: 200, y: 0, width: 40, height: 18)
     var maxHeight: CGFloat = 1000
     var isOpen = false
+    /// The panel can be seen, also while it folds. Its rows exist only then, because they take more memory than all the rest.
+    var onScreen = false
     /// Set by the panel's window: opens a link and puts the panel away.
     @ObservationIgnored var follow: (URL) -> Void = { _ in }
     @ObservationIgnored var changed: () -> Void = {}
@@ -77,8 +80,14 @@ enum Motion {
     }
     var mine: [TurnItem] { left.filter { $0.place == place } }
     var stops: Int { left.count { $0.kind == .agent } }
+    /// For the menu bar, which is always up to date.
+    var badge: (stops: Int, cantTell: Bool, working: Bool) {
+        let s = newest?.list ?? shown, hidden = store.hidden(now: newest?.at ?? now)
+        return (s.items.count { $0.kind == .agent && !hidden.contains($0.id) }, Self.cantTell(s), !s.working.isEmpty)
+    }
     var laterCount: Int { store.hidden(now: now).count }
-    var cantTell: Bool { shown.problems.contains { $0.contains("sessions") } }
+    var cantTell: Bool { Self.cantTell(shown) }
+    private static func cantTell(_ s: Snapshot) -> Bool { s.problems.contains { $0.contains("sessions") } }
 
     var title: String { today ? "Today" : stops > 0 ? "Your turn" : cantTell ? "Can’t tell" : "When you have time" }
     var status: String {
@@ -134,6 +143,7 @@ enum Motion {
     }
 
     var entries: [Entry] {
+        guard onScreen else { return [] }
         if today {
             if lanes.isEmpty { return [.strip(dayRead == nil ? "Reading today’s sessions" : "No agent has worked today.")] }
             return [.axis] + lanes.map(Entry.lane)
@@ -179,13 +189,16 @@ enum Motion {
     }
 
     func show(_ s: Snapshot, at time: Date) {
-        // While the panel catches up with what you last saw, the newest list waits its turn.
-        if newest != nil { newest = s; return }
-        try? store.tidy(now: time)
+        // Something you moved to tomorrow is back.
+        let back = store.later.contains { $0.until <= time }
+        if back { try? store.tidy(now: time) }
+        // A closed panel only needs its number, and one that catches up with what you last saw shows the newest list after that.
+        if newest != nil || (loaded && !isOpen) { newest = (s, time); changed(); return }
         let same = s == shown
+        // Times are shown in minutes, so they needn't follow every reading.
+        guard !same || !loaded || back || time.timeIntervalSince(now) > 5 else { return }
         now = time
         if today, same { remake() }
-        // The same list can still count differently, when something you moved to tomorrow is back.
         guard !same || !loaded else { changed(); return }
         let before = open
         let next = before.flatMap { self.next(after: $0) }
@@ -304,7 +317,9 @@ enum Motion {
     /// The pointer is over a place in the day, or has left it.
     func look(_ at: CGPoint?) {
         guard today, !lanes.isEmpty, let at, at.y > 4 + DaySize.air, at.x > DaySize.left - 6, at.x < DaySize.left + DaySize.track + 6 else { if look != nil { look = nil }; return }
-        look = scale.date(at.x - DaySize.left)
+        // The line stands on whole points, so a smaller move changes nothing.
+        let to = scale.date((at.x - DaySize.left).rounded())
+        if look != to { look = to }
     }
 
     /// The same with the arrow keys, five minutes at a time.
@@ -361,31 +376,38 @@ enum Motion {
 
     func opening(maxHeight: CGFloat) {
         self.maxHeight = maxHeight
-        // Start from what you last saw, then let the turns that changed hands since then change hands in front of you.
-        if Motion.on, let (old, when) = seen, now.timeIntervalSince(when) < 12 * 3600, !Self.crossed(old, shown).isEmpty {
-            newest = shown
-            shown = old
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                guard let s = self.newest else { return }
-                self.newest = nil
-                self.show(s, at: Date())
+        if let n = newest {
+            // Start from what you last saw, then let the turns that changed hands since then change hands in front of you.
+            if Motion.on, seen, n.at.timeIntervalSince(now) < 12 * 3600, !Self.crossed(shown, n.list).isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    guard self.isOpen, let s = self.newest?.list else { return }
+                    self.newest = nil
+                    self.show(s, at: Date())
+                }
+            } else {
+                newest = nil
+                shown = n.list
             }
+            now = Date()
         }
         isOpen = true
+        if !onScreen { arrival = .there }
+        onScreen = true
         teaching = lessonIsOn
         if open == nil || !mine.contains(where: { $0.id == open }) { open = mine.first?.id }
     }
 
     func closing() {
         isOpen = false
-        if let newest { shown = newest; changed() }
+        if let newest { shown = newest.list }
         newest = nil
         pulled = nil
-        seen = (shown, now)
+        seen = true
     }
 
     /// Once nobody can see it, the panel goes back to its first page.
     func hidden() {
+        onScreen = false
         today = false
         look = nil
         unfoldsNotes = false

@@ -11,10 +11,12 @@ public actor SessionReader {
     }
 
     /// `steps` also reads what each busy agent is doing. The closed panel does not need that.
-    /// `awake` is when the Mac last woke up.
-    public func read(now: Date = Date(), steps: Bool = true, awake: Date = .distantPast) -> Reading {
-        do { return try claude.read(names: names, now: now, steps: steps, awake: awake) } catch { return Reading(problem: "Can’t read Claude sessions") }
+    /// `awake` is when the Mac last woke up. `changed` are the files that have changed since the last reading, if that is known.
+    public func read(now: Date = Date(), steps: Bool = true, awake: Date = .distantPast, changed: Set<String>? = nil) -> Reading {
+        do { return try claude.read(names: names, now: now, steps: steps, awake: awake, changed: changed) } catch { return Reading(problem: "Can’t read Claude sessions") }
     }
+
+    func recent(now: Date, active start: Date) -> [(lane: Lane, file: URL?)] { claude.recent(names: names, now: now, active: start) }
 
     public func verdicts(_ ids: [String]) throws -> [String: Verdict] { try claude.verdicts(ids, now: Date()) }
 }

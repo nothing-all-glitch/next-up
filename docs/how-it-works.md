@@ -46,8 +46,7 @@ doesn't work for Codex yet.
 
 ## The Today view
 
-A day starts at 4 in the morning. Work and waits come from the transcripts. Each part of a file is read once, and then
-only what is new. The end of each row comes from the live list.
+A day starts at 4 in the morning. Work and waits come from the transcripts. The end of each row comes from the live list.
 
 - Rows stand in the order in which the sessions first worked. A session that did nothing today is left out.
 - Breaks of up to 10 minutes don't cut a bar. The total at the top counts only real work.
@@ -56,6 +55,19 @@ only what is new. The end of each row comes from the live list.
   left out.
 - An agent counts as quiet after 12 minutes without writing anything, its helpers included. After the Mac wakes up, the
   12 minutes start again.
+
+## Staying light
+
+The app runs all day, so it should do nothing that nobody needs.
+
+- macOS tells it which files have changed, and only those are read. Once a minute it looks at all of them, in case
+  something was missed.
+- Transcripts can be hundreds of megabytes. `Growing` reads the end once, and after that only the new lines.
+- While the panel is closed, only the number in the menu bar is kept up to date. The rows don't exist, the devices aren't
+  asked, and the notes are read every ten minutes.
+- While the screen is off, nothing is read.
+- Text patterns are built once and kept. In Swift, building one takes longer than using it.
+- `MallocSpaceEfficient` in the app's `Info.plist` makes macOS take freed memory back. It roughly halves the memory.
 
 ## Headset and phone
 
@@ -72,8 +84,9 @@ files apart from yours. Then send it commands:
     swift scripts/poke.swift click 200 400
     swift scripts/poke.swift shot picture.png
 
-The other commands are in `obey` in `Sources/NextUp/App.swift`. `--still` turns motion off, `--no-room` pretends that
-the menu bar is full, and `--closed` starts the app without opening the panel.
+The other commands are in `obey` in `Sources/NextUp/App.swift`. `screen off` and `screen on` pretend that the screen
+went dark. `--still` turns motion off, `--no-room` pretends that the menu bar is full, and `--closed` starts the app
+without opening the panel.
 
 ## The pictures
 

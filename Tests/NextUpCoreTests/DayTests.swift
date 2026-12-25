@@ -134,7 +134,7 @@ private func kinds(_ s: [Stretch]) -> [String] { s.map { "\($0.kind) \(Int($0.fr
         #expect(abs(s.pieces[1].right - s.pieces[1].left - DayScale.foldWidth) < 0.001 && abs(s.pieces.last!.right - 400) < 0.001)
         #expect(s.x(at(0)) == 0 && abs(s.x(at(400)) - 400) < 0.001)
         for m in stride(from: 0.0, through: 400, by: 13) { #expect(abs(s.date(s.x(at(m)))!.timeIntervalSince(at(m))) < 1) }
-        #expect(s.ticks().allSatisfy { $0.1 > 6 && $0.1 < 394 } && s.ticks().count >= 2)
+        #expect(s.ticks.allSatisfy { $0.x > 6 && $0.x < 394 } && s.ticks.count >= 2)
     }
     @Test func aFewMinutesInTheNightAreLeftOut() {
         func scale(_ early: Double) -> DayScale {

@@ -78,7 +78,11 @@ func facts(_ status: SessionFacts.Status = .idle, box: SessionFacts.Box? = nil, 
         let noise = #"{"type":"user","message":{"content":[{"type":"tool_result","content":"\#(String(repeating: "x", count: 5000)) __update_plan"}]}}"#
         try ([list] + Array(repeating: noise, count: 200) + [copy, next, noise]).joined(separator: "\n").write(to: f, atomically: true, encoding: .utf8)
         #expect(Transcript.ending(of: f)?.step == nil && Transcript.ending(of: f)?.loose == 1)
-        #expect(Transcript.step(in: f) == "Two")
+        #expect(Transcript.steps(in: f).first { $0.status == "in_progress" }?.words == "Two")
+        // An open panel looks for it by itself, and then follows it.
+        var end = Transcript.Follow()
+        let closed = end.read(f)?.step, open = end.read(f, deep: true)?.step
+        #expect(closed == nil && open == "Two")
     }
     @Test func aQuestionBehindOtherRecordsIsFound() throws {
         let f = FileManager.default.temporaryDirectory.appending(path: "nextup-\(UUID().uuidString).jsonl")
@@ -290,19 +294,39 @@ func facts(_ status: SessionFacts.Status = .idle, box: SessionFacts.Box? = nil, 
         let start = #"{"timestamp":"2026-12-22T10:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}"#
         let end = #"{"timestamp":"2026-12-22T10:05:00.000Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done."}}"#
         let output = Array(repeating: #"{"timestamp":"2026-12-22T10:01:00.000Z","type":"response_item","payload":{"type":"function_call_output","output":"\#(String(repeating: "x", count: 5000))"}}"#, count: 200)
-        func read(_ lines: [String], after old: CodexReader.End? = nil) throws -> CodexReader.End {
-            try lines.joined(separator: "\n").write(to: f, atomically: true, encoding: .utf8)
-            return try #require(CodexReader.end(of: f, after: old))
+        func text(_ lines: [String]) -> String { lines.map { $0 + "\n" }.joined() }
+        func read(_ lines: [String]) throws -> CodexReader.End {
+            var all = CodexReader.Follow()
+            try text(lines).write(to: f, atomically: true, encoding: .utf8)
+            let ok = all.read(f)
+            #expect(ok)
+            return all.end
+        }
+        func add(_ s: String) throws {
+            let h = try FileHandle(forWritingTo: f)
+            try h.seekToEnd()
+            try h.write(contentsOf: Data(s.utf8))
+            try h.close()
         }
         let long = try read([start] + output)
         #expect(long.open && long.at == Transcript.date("2026-12-22T10:00:00.000Z"))
         // The next reading goes on from this one, and still sees the turn end.
-        let next = try read([start] + output + output, after: long)
-        #expect(next.open && next.at == long.at)
-        #expect(try !read([start] + output + [end], after: next).open)
+        var one = CodexReader.Follow()
+        func next() -> CodexReader.End { _ = one.read(f); return one.end }
+        #expect(next().open)
+        try add(text(output))
+        let more = next()
+        #expect(more.open && more.at == long.at)
+        try add(end)
+        let ended = next()
+        #expect(!ended.open && ended.ending.text == "Done.")
         // After a finished turn, a long new one is found too.
-        #expect(try read([start, end, start] + output, after: read([start, end])).open)
+        try add("\n" + text([start] + output))
+        let later = next()
+        #expect(later.open && later.ending.text.isEmpty)
         #expect(try !read(output).open)
+        // The same reader notices that the file is another one now.
+        #expect(!next().open)
     }
     @Test func noCodexIsNotAProblem() async {
         let r = await CodexReader(home: URL(filePath: "/nowhere"), names: Names(root: "/u/Dev"), running: { false }).read(now: now)

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Reads Claude Code's own files. It never writes to them.
 final class ClaudeSessions {
@@ -15,10 +16,14 @@ final class ClaudeSessions {
     let alive: (Int32, Date) -> Bool
     let commands: (Int32) -> [Processes.Command]
     private var records: [String: (Date, Record?)] = [:]
-    private var endings: [String: (Date, Ending)] = [:]
+    /// The folder of records has been gone through once.
+    private var listed = false
+    private var endings: [String: (Date, Transcript.Follow)] = [:]
+    /// What was decided about each session that isn't busy, and on which facts.
+    private var judged: [String: (SessionFacts, Verdict)] = [:]
     private var transcripts: [String: URL] = [:]
-    /// Busy sessions whose older output has been searched for a task list, and how far that list had moved on.
-    private var searched: [String: Int] = [:]
+    /// Sessions without a transcript. Looking for one goes through every project, so it is done once a minute.
+    private var missing = Set<String>()
     /// What each running command is for. The note about that can come later, so a miss counts only until the file changes.
     private var purposes: [String: (Date, String?)] = [:]
 
@@ -32,9 +37,11 @@ final class ClaudeSessions {
     var liveFolder: URL { home.appending(path: ".claude/sessions") }
     var projectsFolder: URL { home.appending(path: ".claude/projects") }
 
-    func read(names: Names, now: Date, steps: Bool = true, awake: Date = .distantPast) throws -> Reading {
+    /// `changed` are the files that have changed since the last reading. Without it, everything is looked at again.
+    func read(names: Names, now: Date, steps: Bool = true, awake: Date = .distantPast, changed: Set<String>? = nil) throws -> Reading {
         let live = try liveSessions()
-        let all = try allRecords()
+        let all = try allRecords(changed: changed)
+        defer { if changed == nil { forget(all, now: now) } }
         var items: [TurnItem] = [], working: [WorkingAgent] = []
         var uses: [Place: Use] = [:]
         for r in all where !r.archived {
@@ -42,7 +49,7 @@ final class ClaudeSessions {
             guard now_ != nil || now.timeIntervalSince(r.activity) < TurnRules.window else { continue }
             let status = now_?.status ?? .closed
             // The stored question is enough on its own. The transcript is read only when it is missing or old.
-            let end = status == .busy ? (steps ? ending(r, deep: true) : endings[r.id]?.1) : r.box?.fresh == true ? nil : ending(r)
+            let end = status == .busy ? (steps ? ending(r, deep: true) : endings[r.id]?.1.ending) : r.box?.fresh == true ? nil : ending(r)
             let project = names.project(cwd: r.cwd, title: r.title)
             let link = URL(string: "claude://claude.ai/epitaxy/\(r.id)")
             if let used = end?.deviceUse, status == .busy {
@@ -50,7 +57,7 @@ final class ClaudeSessions {
                 if used > uses[p]?.at ?? .distantPast { uses[p] = Use(by: project, at: used) }
             }
             let left = status == .busy ? nil : now_.flatMap { background(r, $0, now: now) }
-            switch TurnRules.judge(SessionFacts(status: status, box: r.box, ending: end, archived: r.archived, lastActivity: r.activity), now: now) {
+            switch judge(r.id, SessionFacts(status: status, box: r.box, ending: end, archived: r.archived, lastActivity: r.activity), now: now) {
             case .working:
                 working.append(WorkingAgent(session: r.id, project: project, doing: end?.step ?? (r.title == project ? "" : r.title), since: now_?.since ?? r.activity, opens: link,
                                             quiet: lastWrote(r, steps ? end : nil, prompted: now_?.since).flatMap { Quiet.since($0, awake: awake, now: now) }))
@@ -74,6 +81,35 @@ final class ClaudeSessions {
             }
         }
         return Reading(items: items, working: working, uses: uses)
+    }
+
+    /// Most sessions are as they were a moment ago, and finding the question in a message takes longer than comparing it.
+    private func judge(_ id: String, _ f: SessionFacts, now: Date) -> Verdict {
+        guard f.status != .busy, now.timeIntervalSince(f.lastActivity) <= TurnRules.window else { return TurnRules.judge(f, now: now) }
+        if let (old, v) = judged[id], old == f { return v }
+        let v = TurnRules.judge(f, now: now)
+        judged[id] = (f, v)
+        return v
+    }
+
+    /// Lets go of sessions that are over, so that the app doesn't grow while it runs for weeks.
+    private func forget(_ all: [Record], now: Date) {
+        let kept = all.filter { !$0.archived && now.timeIntervalSince($0.activity) < 2 * TurnRules.window }
+        let ids = Set(kept.map(\.id)), clis = Set(kept.map(\.cli))
+        endings = endings.filter { ids.contains($0.key) }
+        judged = judged.filter { ids.contains($0.key) }
+        transcripts = transcripts.filter { clis.contains($0.key) }
+        missing = []
+        if purposes.count > 100 { purposes = [:] }
+    }
+
+    /// The sessions of the past week for the day, each with its transcript if it was active since `start`.
+    func recent(names: Names, now: Date, active start: Date) -> [(lane: Lane, file: URL?)] {
+        // The list has just looked for changes.
+        ((try? allRecords(changed: [])) ?? []).filter { now.timeIntervalSince($0.activity) < TurnRules.window }.map { r in
+            (Lane(session: r.id, project: names.project(cwd: r.cwd, title: r.title), title: r.title, opens: URL(string: "claude://claude.ai/epitaxy/\(r.id)")),
+             r.activity > start ? transcript(r) : nil)
+        }
     }
 
     /// Judges sessions as if each had just ended, for checking the rules against endings read by a person.
@@ -107,25 +143,43 @@ final class ClaudeSessions {
         return out
     }
 
-    func allRecords() throws -> [Record] {
+    func allRecords(changed: Set<String>? = nil) throws -> [Record] {
+        if listed, let changed {
+            for path in changed where path.hasPrefix(recordsFolder.path) && Self.isRecord(path) { note(URL(filePath: path)) }
+        } else { try list() }
+        let out = records.values.compactMap(\.1)
+        if !records.isEmpty, out.isEmpty { listed = false; throw Failure.unreadable }
+        return out
+    }
+
+    private static func isRecord(_ path: String) -> Bool { path.hasSuffix(".json") && path[path.index(after: path.lastIndex(of: "/") ?? path.startIndex)...].hasPrefix("local_") }
+
+    private func list() throws {
+        listed = false
         let fm = FileManager.default
         // For a missing folder the enumerator is simply empty, which would look as if nothing waits.
-        guard (try? fm.contentsOfDirectory(atPath: recordsFolder.path)) != nil,
-              let walk = fm.enumerator(at: recordsFolder, includingPropertiesForKeys: [.contentModificationDateKey]) else { throw Failure.unreadable }
-        var seen = Set<String>(), out: [Record] = []
-        for case let f as URL in walk where f.lastPathComponent.hasPrefix("local_") && f.pathExtension == "json" {
-            let when = modified(f)
+        guard (try? fm.contentsOfDirectory(atPath: recordsFolder.path)) != nil, let walk = fm.enumerator(atPath: recordsFolder.path) else { throw Failure.unreadable }
+        var seen = Set<String>()
+        let folder = recordsFolder
+        while let name = autoreleasepool(invoking: { walk.nextObject() as? String }) {
+            guard Self.isRecord("/" + name) else { continue }
+            let f = folder.appending(path: name)
             seen.insert(f.path)
-            if let old = records[f.path], old.0 == when { if let r = old.1 { out.append(r) }; continue }
-            let r = json(f).flatMap(Self.record)
-            // A file caught halfway through a write keeps its last good reading.
-            if r == nil, let old = records[f.path]?.1 { out.append(old); continue }
-            records[f.path] = (when, r)
-            if let r { out.append(r) }
+            note(f)
         }
         records = records.filter { seen.contains($0.key) }
-        if !seen.isEmpty, out.isEmpty { throw Failure.unreadable }
-        return out
+        listed = true
+    }
+
+    /// Reads one record, if it has changed.
+    private func note(_ f: URL) {
+        let when = modified(f)
+        guard when != .distantPast else { records[f.path] = nil; return }
+        guard records[f.path]?.0 != when else { return }
+        let r = autoreleasepool { json(f).flatMap(Self.record) }
+        // A file caught halfway through a write keeps its last good reading.
+        if r == nil, records[f.path]?.1 != nil { return }
+        records[f.path] = (when, r)
     }
 
     static func record(_ o: [String: Any]) -> Record? {
@@ -175,18 +229,13 @@ final class ClaudeSessions {
     private func ending(_ r: Record, deep: Bool = false) -> Ending? {
         guard let f = transcript(r) else { return nil }
         let when = modified(f)
-        if let old = endings[r.id], old.0 == when { return old.1 }
-        let old = endings[r.id]?.1
-        guard var e = Transcript.ending(of: f) else { return old }
-        // Long output pushes the task list out of the part that is read. Look further back the first time, and whenever
-        // the list has moved on since.
-        if deep, e.step == nil, searched[r.id] != e.loose {
-            searched[r.id] = e.loose
-            e.step = Transcript.step(in: f)
+        if let old = endings[r.id], old.0 == when { return old.1.ending }
+        let known = endings[r.id] != nil
+        guard let e = endings[r.id, default: (when, .init())].1.read(f, deep: deep) else {
+            if !known { endings[r.id] = nil }
+            return endings[r.id]?.1.ending
         }
-        e.step = e.step ?? old?.step
-        e.deviceUse = e.deviceUse ?? old?.deviceUse
-        endings[r.id] = (when, e)
+        endings[r.id]!.0 = when
         return e
     }
 
@@ -196,7 +245,7 @@ final class ClaudeSessions {
         let guess = projectsFolder.appending(path: "\(folder)/\(r.cli).jsonl")
         let fm = FileManager.default
         var found = fm.fileExists(atPath: guess.path) ? guess : nil
-        if found == nil, let all = try? fm.contentsOfDirectory(at: projectsFolder, includingPropertiesForKeys: nil) {
+        if found == nil, missing.insert(r.cli).inserted, let all = try? fm.contentsOfDirectory(at: projectsFolder, includingPropertiesForKeys: nil) {
             found = all.lazy.map { $0.appending(path: "\(r.cli).jsonl") }.first { fm.fileExists(atPath: $0.path) }
         }
         transcripts[r.cli] = found
@@ -231,16 +280,20 @@ extension String {
 }
 
 public enum Processes {
+    /// The program that was found last for each name. It mostly still runs, which saves asking all the others.
+    private static let found = Mutex<[String: pid_t]>([:])
+
     /// Whether any program with this name in its path runs.
     public static func running(_ name: String) -> Bool {
+        var path = [CChar](repeating: 0, count: 4096)
+        func fits(_ pid: pid_t) -> Bool { proc_pidpath(pid, &path, UInt32(path.count)) > 0 && strcasestr(path, name) != nil }
+        if let old = found.withLock({ $0[name] }), fits(old) { return true }
         var pids = [pid_t](repeating: 0, count: 4096)
         let n = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        var path = [CChar](repeating: 0, count: 4096)
-        return pids.prefix(Int(max(0, n))).contains { pid in
-            proc_pidpath(pid, &path, UInt32(path.count)) > 0 && String(cString: path).localizedCaseInsensitiveContains(name)
-        }
+        let pid = pids.prefix(Int(max(0, n))).first(where: fits)
+        found.withLock { $0[name] = pid }
+        return pid != nil
     }
-
 
     /// True when the process still runs and is not a newer one that took over the number.
     public static func alive(_ pid: Int32, _ started: Date) -> Bool {

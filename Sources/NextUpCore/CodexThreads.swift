@@ -10,7 +10,7 @@ public actor CodexReader {
     private let names: Names
     private let running: @Sendable () -> Bool
     private var list: (Date, [Thread]) = (.distantPast, [])
-    private var endings: [String: (Date, End)] = [:]
+    private var endings: [String: (Date, Follow)] = [:]
 
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser, names: Names = .standard) {
         self.init(home: home, names: names, running: { Processes.running("codex") })
@@ -25,12 +25,16 @@ public actor CodexReader {
         let folder = home.appending(path: ".codex")
         guard FileManager.default.fileExists(atPath: folder.path) else { return Reading() }
         guard let threads = try? threads(in: folder, now: now) else { return Reading(problem: "Can’t read Codex threads") }
+        if endings.count > threads.count { let ids = Set(threads.map(\.id)); endings = endings.filter { ids.contains($0.key) } }
         var r = Reading()
         for t in threads {
             let file = URL(filePath: t.file), when = modified(file)
             guard now.timeIntervalSince(when) < TurnRules.window else { continue }
-            if endings[t.id]?.0 != when { endings[t.id] = Self.end(of: file, after: endings[t.id]?.1).map { (when, $0) } }
-            guard var e = endings[t.id]?.1 else { continue }
+            if endings[t.id]?.0 != when {
+                guard endings[t.id, default: (when, .init())].1.read(file) else { endings[t.id] = nil; continue }
+                endings[t.id]!.0 = when
+            }
+            guard var e = endings[t.id]?.1.end else { continue }
             // Without a time it can read, the file's own date is close enough. A question must not vanish over that.
             if e.at == .distantPast { e.at = when }
             let title = Words.clip(t.title.isEmpty ? "Untitled thread" : t.title, 44)
@@ -75,14 +79,14 @@ public actor CodexReader {
     }
 
     /// Codex ends some messages with notes to its own app.
-    private static func words(_ p: [String: Any]) -> String {
+    static func words(_ p: [String: Any]) -> String {
         (p["last_agent_message"] as? String ?? "").split(separator: "\n").filter { !$0.hasPrefix("::") }.joined(separator: "\n")
     }
 
     // MARK: The list of threads
 
     private func threads(in folder: URL, now: Date) throws -> [Thread] {
-        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.wholeMatch(of: /state_\d+\.sqlite/) != nil }
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix("state_") && $0.hasSuffix(".sqlite") && Int($0.dropFirst(6).dropLast(7)) != nil }
         guard let name = files.max(by: { $0.localizedStandardCompare($1) == .orderedAscending }) else { return [] }
         let db = folder.appending(path: name), wal = folder.appending(path: name + "-wal")
         let when = max(modified(db), modified(wal))
@@ -121,52 +125,65 @@ public actor CodexReader {
     // MARK: The end of a thread
 
     /// `marked` when the start or the end of a turn was in the part that was read.
-    struct End { var ending = Ending(); var open = false; var at = Date.distantPast; var marked = false }
+    struct End {
+        var ending = Ending(), open = false, at = Date.distantPast, marked = false
 
-    /// `old` is the last reading of the same thread. One turn can write more than the part that is read first.
-    static func end(of file: URL, after old: End? = nil, bytes: UInt64 = 600_000) -> End? {
-        guard let h = try? FileHandle(forReadingFrom: file) else { return nil }
-        defer { try? h.close() }
-        guard let size = try? h.seekToEnd() else { return nil }
-        let from = size > bytes ? size - bytes : 0
-        try? h.seek(toOffset: from)
-        guard let data = try? h.readToEnd() else { return nil }
-        var lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
-        if from > 0, !lines.isEmpty { lines.removeFirst() }
-        let e = parse(lines)
-        if e.marked || from == 0 { return e }
-        // Still the turn that was open before. Otherwise its start is further back.
-        guard var same = old, same.open else { return end(of: file, bytes: bytes * 4) }
-        same.ending.deviceUse = e.ending.deviceUse ?? same.ending.deviceUse
-        return same
+        mutating func take(_ line: Data) {
+            // Turns and commands are all that counts here. The rest is output, and there is much of it.
+            guard Transcript.has(line, #""task_"#) || Transcript.has(line, #""turn_aborted""#) || ["adb", "metavr", "hzdb"].contains(where: { Transcript.has(line, $0) }),
+                  let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let p = o["payload"] as? [String: Any] else { return }
+            let time = Transcript.date(o["timestamp"])
+            switch p["type"] as? String {
+            case "task_started":
+                self = End(open: true, at: time ?? at, marked: true)
+            case "task_complete":
+                open = false
+                marked = true
+                at = time ?? at
+                ending.text = words(p)
+            case "turn_aborted":
+                open = false
+                marked = true
+                at = time ?? at
+                ending.answered = true
+            case "function_call", "custom_tool_call", "local_shell_call":
+                if Transcript.usesDevice(String(decoding: line, as: UTF8.self)) { ending.deviceUse = time ?? ending.deviceUse }
+            default: break
+            }
+        }
+    }
+
+    /// The end of one thread. When its file has grown, it goes on from there.
+    struct Follow {
+        private(set) var end = End()
+        private var growing = Growing(), whole = End()
+
+        /// Returns whether the file could be read.
+        mutating func read(_ file: URL) -> Bool {
+            var bytes: UInt64 = 600_000
+            while true {
+                var from: UInt64?, e = whole
+                let rest = growing.more(file) { h, size in
+                    e = End()
+                    from = Growing.lineStart(h, size, last: bytes)
+                    return from!
+                } line: { e.take($0) }
+                guard let rest else { return false }
+                whole = e
+                // A last line without its end can still be whole. It is read again when more has come.
+                if !rest.isEmpty { e.take(rest) }
+                end = e
+                // One turn can write more than the part that is read first. Its start is then further back.
+                guard let from, from > 0, !e.marked else { return true }
+                growing = Growing()
+                bytes *= 4
+            }
+        }
     }
 
     static func parse(_ lines: [Data]) -> End {
         var e = End()
-        for line in lines {
-            guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let p = o["payload"] as? [String: Any] else { continue }
-            let at = Transcript.date(o["timestamp"])
-            switch p["type"] as? String {
-            case "task_started":
-                e.open = true
-                e.marked = true
-                e.ending = Ending()
-                e.at = at ?? e.at
-            case "task_complete":
-                e.open = false
-                e.marked = true
-                e.at = at ?? e.at
-                e.ending.text = words(p)
-            case "turn_aborted":
-                e.open = false
-                e.marked = true
-                e.at = at ?? e.at
-                e.ending.answered = true
-            case "function_call", "custom_tool_call", "local_shell_call":
-                if Transcript.usesDevice(String(decoding: line, as: UTF8.self)) { e.ending.deviceUse = at ?? e.ending.deviceUse }
-            default: break
-            }
-        }
+        lines.forEach { e.take($0) }
         return e
     }
 }

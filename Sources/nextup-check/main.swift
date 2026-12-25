@@ -13,7 +13,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--endings"), CommandLine.argume
 // With --watch and a number of minutes, it reports each session that changes sides, and how long that took to notice.
 if let i = CommandLine.arguments.firstIndex(of: "--watch"), let minutes = Double(CommandLine.arguments.dropFirst(i + 1).first ?? "") {
     let (changes, more) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
-    let watcher = Watcher(Watcher.claudeFolders()) { more.yield() }
+    let watcher = Watcher(Watcher.claudeFolders()) { _ in more.yield() }
     let reader = SessionReader(), end = Date().addingTimeInterval(minutes * 60)
     var known: [String: Bool] = [:]
     Task { try? await Task.sleep(for: .seconds(minutes * 60)); more.finish() }
@@ -57,7 +57,7 @@ if CommandLine.arguments.contains("--day") {
     let lanes = Day.lanes(read, s, now: t)
     for l in lanes { print("  \(l.project) | \(l.title) | \(l.state)\n    worked \(Times.length(l.total(.work))), waited \(Times.length(l.total(.wait))) | " + l.past.map { "\($0.kind == .work ? "W" : $0.kind == .wait ? "q" : $0.kind == .command ? "c" : "-")\(hm($0.from))-\(hm($0.to))" }.joined(separator: " ")) }
     let scale = DayScale(lanes, now: t, width: 400)
-    print("  scale", scale.pieces.map { "\(hm($0.from))-\(hm($0.to)) \(Int($0.left))-\(Int($0.right))\($0.folded ? " folded" : "")" }, scale.ticks().map { hm($0.0) })
+    print("  scale", scale.pieces.map { "\(hm($0.from))-\(hm($0.to)) \(Int($0.left))-\(Int($0.right))\($0.folded ? " folded" : "")" }, scale.ticks.map { hm($0.at) })
 }
 if !s.problems.isEmpty { print("\nPROBLEMS", s.problems) }
 print(String(format: "\nread in %.2f s", Date().timeIntervalSince(t)))

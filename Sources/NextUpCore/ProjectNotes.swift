@@ -1,5 +1,27 @@
 import Foundation
 
+/// Built once, because building a pattern takes longer than using it.
+private enum Pattern {
+    nonisolated(unsafe) static let heading = /^(#{1,6})\s+(.*)$/
+    nonisolated(unsafe) static let waiting = /(?i)waiting (on|for) (the )?(owner|you)\b/
+    nonisolated(unsafe) static let over = /(?i)\bdone\b|—/
+    nonisolated(unsafe) static let oneLine = /(?i)^\s*(?:[-*]\s+)?(?:\*\*)?Waiting on the owner:(?:\*\*)?\s*(.+)$/
+    nonisolated(unsafe) static let bullet = /^(?:[-*]|\d+[.)])\s+/
+    nonisolated(unsafe) static let lead = /^(?:[-*]|\d+[.)])\s+\*\*(.+?)\*\*/
+    nonisolated(unsafe) static let inner = /^\s+(?:[-*]|\d+[.)])\s+/
+    nonisolated(unsafe) static let nothing = /(?i)^(nothing\b|optional\b|none\b|\[x\]|~~)/
+    nonisolated(unsafe) static let veto = /(?i)\bmay veto\b|\byours to veto\b/
+    nonisolated(unsafe) static let headset = /(?i)\bheadset\b|\bin VR\b/
+    nonisolated(unsafe) static let phone = /(?i)\bphone\b|\bA52s\b/
+    nonisolated(unsafe) static let trying = /(?i)\bchecks?\b|\bfeels?\b|\bplaytest\b/
+    nonisolated(unsafe) static let desk = /(?i)\bpolicy\b|\brelease\b|\bstore\b/
+    nonisolated(unsafe) static let aside = /\s*\([^)]*\)/
+    nonisolated(unsafe) static let opening = /^(.{20,}?)[:;]\s/
+    nonisolated(unsafe) static let sentence = /^(.{12,}?[.?!])(?:\s|$)/
+    nonisolated(unsafe) static let asked = /(?i)\basked (\d{4})-(\d{2})-(\d{2})/
+    nonisolated(unsafe) static let author = /(?m)^author-time (\d+)/
+}
+
 /// Reads "Waiting on the owner" lists in each project's STATE.md. It never changes them.
 final class ProjectNotes {
     struct Entry: Equatable { var text: String; var lead: String?; var line: Int; var headsetHeading = false }
@@ -55,23 +77,23 @@ final class ProjectNotes {
         var out: [Entry] = [], level = 0, headset = false
         for (n, raw) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
             let line = String(raw)
-            if let h = line.firstMatch(of: /^(#{1,6})\s+(.*)$/) {
+            if let h = line.firstMatch(of: Pattern.heading) {
                 let depth = h.1.count
-                if h.2.contains(/(?i)waiting (on|for) (the )?(owner|you)\b/), !h.2.contains(/(?i)\bdone\b|—/) {
+                if h.2.contains(Pattern.waiting), !h.2.contains(Pattern.over) {
                     level = depth
                     headset = h.2.localizedCaseInsensitiveContains("headset")
                 } else if level > 0, depth <= level { level = 0 }
                 continue
             }
-            if let m = line.firstMatch(of: /(?i)^\s*(?:[-*]\s+)?(?:\*\*)?Waiting on the owner:(?:\*\*)?\s*(.+)$/) {
+            if let m = line.firstMatch(of: Pattern.oneLine) {
                 out.append(Entry(text: Words.plain(String(m.1)), lead: nil, line: n + 1))
                 continue
             }
             guard level > 0 else { continue }
-            if line.contains(/^(?:[-*]|\d+[.)])\s+/) {
-                let lead = line.firstMatch(of: /^(?:[-*]|\d+[.)])\s+\*\*(.+?)\*\*/).map { Words.plain(String($0.1)).trimmingCharacters(in: CharacterSet(charactersIn: ".:")) }
+            if line.contains(Pattern.bullet) {
+                let lead = line.firstMatch(of: Pattern.lead).map { Words.plain(String($0.1)).trimmingCharacters(in: CharacterSet(charactersIn: ".:")) }
                 out.append(Entry(text: Words.plain(line), lead: lead, line: n + 1, headsetHeading: headset))
-            } else if line.hasPrefix("  "), let last = out.indices.last, !line.contains(/^\s+(?:[-*]|\d+[.)])\s+/) {
+            } else if line.hasPrefix("  "), let last = out.indices.last, !line.contains(Pattern.inner) {
                 out[last].text += " " + Words.plain(line)
             }
         }
@@ -79,27 +101,27 @@ final class ProjectNotes {
     }
 
     static func skippable(_ t: String) -> Bool {
-        t.contains(/(?i)^(nothing\b|optional\b|none\b|\[x\]|~~)/) || t.contains(/(?i)\bmay veto\b|\byours to veto\b/)
+        t.contains(Pattern.nothing) || t.contains(Pattern.veto)
     }
 
     static func place(_ e: Entry, vr: Bool) -> Place {
-        if e.headsetHeading || e.text.contains(/(?i)\bheadset\b|\bin VR\b/) { return .headset }
-        if e.text.contains(/(?i)\bphone\b|\bA52s\b/) { return .phone }
-        if vr, e.text.contains(/(?i)\bchecks?\b|\bfeels?\b|\bplaytest\b/), !e.text.contains(/(?i)\bpolicy\b|\brelease\b|\bstore\b/) { return .headset }
+        if e.headsetHeading || e.text.contains(Pattern.headset) { return .headset }
+        if e.text.contains(Pattern.phone) { return .phone }
+        if vr, e.text.contains(Pattern.trying), !e.text.contains(Pattern.desk) { return .headset }
         return .mac
     }
 
     /// The gist of an entry: its bold lead, or its first sentence without asides.
     static func short(_ e: Entry) -> String {
         var t = e.lead ?? sentence(e.text)
-        if t.count > 80 { t = t.replacing(/\s*\([^)]*\)/, with: "") }
-        if t.count > 80, let m = t.firstMatch(of: /^(.{20,}?)[:;]\s/) { t = String(m.1) }
+        if t.count > 80 { t = t.replacing(Pattern.aside, with: "") }
+        if t.count > 80, let m = t.firstMatch(of: Pattern.opening) { t = String(m.1) }
         t = Words.clip(t)
         return t.prefix(1).uppercased() + t.dropFirst()
     }
 
     static func sentence(_ t: String) -> String {
-        if let m = t.firstMatch(of: /^(.{12,}?[.?!])(?:\s|$)/) { return String(m.1).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+        if let m = t.firstMatch(of: Pattern.sentence) { return String(m.1).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
         return t
     }
 
@@ -115,14 +137,14 @@ final class ProjectNotes {
     }
 
     static func askedDate(_ t: String) -> Date? {
-        guard let m = t.firstMatch(of: /(?i)\basked (\d{4})-(\d{2})-(\d{2})/) else { return nil }
+        guard let m = t.firstMatch(of: Pattern.asked) else { return nil }
         return Calendar.current.date(from: DateComponents(year: Int(m.1), month: Int(m.2), day: Int(m.3), hour: 12))
     }
 
     /// When the line was written, from git. Reading history changes nothing.
     static func blame(_ f: URL, _ line: Int) -> Date? {
         guard let out = Shell.run("/usr/bin/git", ["-C", f.deletingLastPathComponent().path, "--no-optional-locks", "blame", "--porcelain", "-L", "\(line),\(line)", "--", f.lastPathComponent]),
-              let m = out.firstMatch(of: /(?m)^author-time (\d+)/), !out.hasPrefix("0000000000"), let s = Double(m.1) else { return nil }
+              let m = out.firstMatch(of: Pattern.author), !out.hasPrefix("0000000000"), let s = Double(m.1) else { return nil }
         return Date(timeIntervalSince1970: s)
     }
 }

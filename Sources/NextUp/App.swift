@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let codex = CodexReader()
     private let notes = NotesReader()
     private let devices = DeviceReader()
-    private let day = DayReader()
+    private lazy var day = DayReader(claude: sessions, codex: codex)
     /// When the Mac last woke up. Agents slept too, so their silence starts again.
     private var awake = Date.distantPast { didSet { model.awake = awake } }
     private var seen = DeviceState.unknown
@@ -41,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var readings: [String: Reading] = [:]
     private static let sources = ["sessions", "codex", "notes"]
     private var reading = Set<String>(), again = Set<String>()
+    /// The files that have changed since the last reading. Nothing means that all of them must be looked at.
+    private var touched: Set<String>?
+    /// The screen is off, so nobody can see what changes.
+    private var resting = false
 
     // MARK: Being opened
 
@@ -92,12 +96,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.options = { [weak self] in self?.menu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
         model.wantsDay = { [weak self] in self?.refresh("day") }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.awake = Date() }
+            MainActor.assumeIsolated { self?.awake = Date(); self?.rest(false) }
+        }
+        for (name, off) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.rest(off) } }
         }
         model.changed = { [weak self] in self?.drawIcon() }
         drawIcon()
-        watcher = Watcher(Watcher.claudeFolders()) { [weak self] in Task { @MainActor in self?.refresh("sessions") } }
-        codexWatcher = Watcher(Watcher.codexFolders()) { [weak self] in Task { @MainActor in self?.refresh("codex") } }
+        watcher = Watcher(Watcher.claudeFolders()) { [weak self] files in Task { @MainActor in self?.touch(files); self?.refresh("sessions") } }
+        codexWatcher = Watcher(Watcher.codexFolders()) { [weak self] _ in Task { @MainActor in self?.refresh("codex") } }
         refreshAll()
         tick()
         if debug { listen() }
@@ -105,38 +112,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Reading
 
+    /// Changes arrive by themselves. This catches the slow ones: waits growing, notes edited, processes gone.
+    /// The closed panel shows only a number, so once a minute is enough for it.
     private func tick() {
-        // Changes arrive by themselves. This catches the slow ones: waits growing, notes edited, processes gone.
-        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
+        clock?.invalidate()
+        beats = 0
+        guard !resting else { return }
+        let open = model.isOpen
+        clock = .scheduledTimer(withTimeInterval: open ? 10 : 60, repeats: true) { _ in
             MainActor.assumeIsolated { [weak self] in
                 guard let self else { return }
                 beats += 1
-                if beats.isMultiple(of: 6) { refreshAll() } else if model.isOpen { refresh("sessions"); refresh("codex"); refresh("devices") }
+                let minute = !open || beats.isMultiple(of: 6)
+                if minute { touched = nil }
+                refresh("sessions")
+                refresh("codex")
+                if open { refresh("devices") }
+                if open ? minute : beats.isMultiple(of: 10) { refresh("notes") }
                 if model.today { refresh("day") }
             }
-        }.tolerance = 2
+        }
+        clock?.tolerance = open ? 2 : 10
     }
+    private var clock: Timer?
     private var beats = 0
+
+    private func rest(_ off: Bool) {
+        guard off != resting else { return }
+        resting = off
+        tick()
+        if !off { refreshAll() }
+    }
+
+    private func touch(_ files: Set<String>?) {
+        if let files { touched?.formUnion(files) } else { touched = nil }
+    }
+
     private let debug = CommandLine.arguments.contains("--debug")
     /// Counts openings and closings, so an old closing can't hide a new panel.
     private var folding = 0
     private var iconRun: Task<Void, Never>?
     private var iconShown: (count: String, level: CGFloat, working: Bool, lit: Bool)?
 
-    private func refreshAll() { for s in Self.sources + ["devices"] { refresh(s) } }
+    private func refreshAll() {
+        touched = nil
+        for s in Self.sources + ["devices"] { refresh(s) }
+    }
+
+    private var dayAt = Date.distantPast
 
     /// One read of a source at a time. A change during a read asks for one more.
     private func refresh(_ source: String) {
+        guard !resting else { return }
         guard reading.insert(source).inserted else { again.insert(source); return }
-        let steps = model.isOpen, awake = awake
+        let steps = model.isOpen, awake = awake, changed = touched
+        if source == "sessions" { touched = [] }
         Task {
             switch source {
             case "notes": readings[source] = await notes.read()
             case "codex": readings[source] = await codex.read(awake: awake)
             case "devices": seen = await devices.read()
-            case "day": model.day(await day.read(), at: Date())
-            default: readings[source] = await sessions.read(steps: steps, awake: awake)
-                if model.today { refresh("day") }
+            case "day": model.day(await day.read(), at: Date()); dayAt = Date()
+            default: readings[source] = await sessions.read(steps: steps, awake: awake, changed: changed)
+                // A few seconds are less than the width of a line there.
+                if model.today, Date().timeIntervalSince(dayAt) > 5 { refresh("day") }
             }
             // Wait for Claude's sessions, so the first list isn't missing the most important part.
             if readings["sessions"] != nil { model.show(Snapshot(Self.sources.compactMap { readings[$0] }, devices: seen), at: Date()) }
@@ -149,12 +188,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func drawIcon() {
-        let n = model.stops, count = n > 0 ? "\(n)" : model.cantTell ? "?" : ""
-        let new = (count: count, level: CGFloat(count.isEmpty ? 7 : 0), working: !model.shown.working.isEmpty, lit: lit)
-        item.button?.setAccessibilityLabel("Next Up, " + (n > 0 ? "\(n) stopped" : model.cantTell ? "can’t read Claude sessions" : "no agent stopped"))
+        let (n, cantTell, working) = model.badge, count = n > 0 ? "\(n)" : cantTell ? "?" : ""
+        let new = (count: count, level: CGFloat(count.isEmpty ? 7 : 0), working: working, lit: lit)
         let old = iconShown
         guard old == nil || old! != new else { return }
         iconShown = new
+        item.button?.setAccessibilityLabel("Next Up, " + (n > 0 ? "\(n) stopped" : cantTell ? "can’t read Claude sessions" : "no agent stopped"))
         iconRun?.cancel()
         guard Motion.on, let old, old.count != new.count else { item.button?.image = StatusIcon.image(count: new.count, level: new.level, lit: lit); return }
         // The water settles and the icon gives a small jump. Then it rests, because a menu bar icon that never stops
@@ -214,6 +253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "notefilm": Render.film(noteWindow.contentView!, to: words[1], seconds: Double(words[2]) ?? 1) { [weak self] in self?.obey(Array(words.dropFirst(3))) }
         case "iconshot": try? item.button?.image?.tiffRepresentation?.write(to: URL(filePath: words[1]))
         case "note": note.isUp ? show() : ()
+        // What macOS says when the screen goes off and on.
+        case "screen": NSWorkspace.shared.notificationCenter.post(name: words.last == "off" ? NSWorkspace.screensDidSleepNotification : NSWorkspace.screensDidWakeNotification, object: nil)
         case "look": model.look(words.count > 1 ? CGPoint(x: Double(words[1]) ?? 0, y: 200) : nil)
         case "kick": model.kick(480, at: Date())
         case "key", "click", "drag", "scroll", "move":
@@ -242,7 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.show(s, at: Date())
         default: break
         }
-        print("\(first) window \(window.windowNumber) frame \(window.frame) icon \(item.button?.window?.frame ?? .zero) stops \(model.stops) \(model.place)")
+        print("\(first) window \(window.windowNumber) frame \(window.frame) icon \(item.button?.window?.frame ?? .zero) stops \(model.stops) \(model.place) badge \(model.badge.stops)")
         fflush(stdout)
     }
 
@@ -296,6 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func show() {
         guard let (icon, screen, hasRoom) = anchor() else { return }
+        rest(false)
         hideNote(now: true)
         let area = screen.visibleFrame, m = PanelStage.margin, w = PanelView.width
         let x = min(max(icon.midX - w / 2, area.minX + 8), area.maxX - w - 8)
@@ -304,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.icon = CGRect(x: icon.minX - x, y: 0, width: icon.width, height: 18)
         model.hasRoom = hasRoom
         model.opening(maxHeight: top - area.minY - PanelStage.gap - 16)
+        tick()
         lit = model.teaching
         folding += 1
         if Motion.on {
@@ -333,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard model.isOpen else { return }
         let teach = again || (model.lessonIsOn && !quietly)
         model.closing()
+        tick()
         folding += 1
         if teach { lit = true }
         let mine = folding

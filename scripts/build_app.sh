@@ -8,7 +8,10 @@ app="build/Next Up.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp .build/release/NextUp "$app/Contents/MacOS/Next Up"
+# Names of functions are only for debugging. They are half of the file.
+strip -x "$app/Contents/MacOS/Next Up"
 [[ -f scripts/AppIcon.icns ]] && cp scripts/AppIcon.icns "$app/Contents/Resources/"
+# MallocSpaceEfficient makes macOS take freed memory back. Without it, the app keeps nearly twice as much.
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -22,6 +25,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$(date +%Y%m%d%H%M)</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>LSUIElement</key><true/>
+<key>LSEnvironment</key><dict><key>MallocSpaceEfficient</key><string>1</string></dict>
 <key>NSDesktopFolderUsageDescription</key><string>Your projects are on the Desktop. Next Up reads the STATE.md notes in them to show what is waiting for you. It changes nothing.</string>
 </dict></plist>
 PLIST
