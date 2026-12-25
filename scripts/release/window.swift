@@ -66,7 +66,7 @@ var records = [
     record(".", "bwsp", "blob", try plist(["WindowBounds": "{{200, 160}, {\(Int(size.width)), \(Int(size.height) + 28)}}", "ShowSidebar": false, "ContainerShowSidebar": false, "ShowToolbar": false, "ShowStatusBar": false, "ShowPathbar": false, "ShowTabView": false])),
     record(".", "icvl", "type", Data("icnv".utf8)),
     record(".", "icvp", "blob", try plist(["viewOptionsVersion": 1, "backgroundType": 2, "backgroundColorRed": 1.0, "backgroundColorGreen": 1.0, "backgroundColorBlue": 1.0, "arrangeBy": "none", "iconSize": 104.0, "textSize": 13.0, "gridSpacing": 100.0, "gridOffsetX": 0.0, "gridOffsetY": 0.0, "labelOnBottom": true, "showIconPreview": true, "showItemInfo": false, "scrollPositionX": 0.0, "scrollPositionY": 0.0])),
-    record(".", "pBBk", "blob", try picture.bookmarkData()),
+    record(".", "pBBk", "blob", try picture.bookmarkData(options: .withoutImplicitSecurityScope)),
     record(".", "vSrn", "long", one),
 ]
 for (name, at) in zip(names, places).sorted(by: { $0.0.lowercased() < $1.0.lowercased() }) {
